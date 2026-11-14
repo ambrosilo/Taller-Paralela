@@ -4,6 +4,10 @@
 #include <string>
 #include <vector>
 #include <unordered_set>
+#include <unordered_map>   
+#include <algorithm>       
+#include <iomanip>         
+#include "api.h"
 
 using namespace std;
 
@@ -36,6 +40,38 @@ bool fechaEnRango(const string& fecha) {
     // Extraemos el año de la fecha 
     int anio = stoi(fecha.substr(0, 4));
     return anio >= 2023 && anio <= 2025;
+}
+
+// Clave para agrupar: país + id_cliente
+struct ClaveAcumulacion {
+    int pais;
+    string id_cliente;
+    
+    bool operator==(const ClaveAcumulacion& otra) const {
+        return pais == otra.pais && id_cliente == otra.id_cliente;
+    }
+};
+
+// Función hash para poder usar unordered_map con ClaveAcumulacion
+struct HashClave {
+    size_t operator()(const ClaveAcumulacion& k) const {
+        return hash<int>()(k.pais) ^ (hash<string>()(k.id_cliente) << 1);
+    }
+};
+
+// Convierte el código de país al nombre que espera la API
+string nombrePais(int codigo) {
+    switch (codigo) {
+        case 0: return "chile";
+        case 1: return "colombia";
+        case 2: return "ecuador";
+        default: return "";
+    }
+}
+
+// Extrae solo la fecha (YYYY-MM-DD) de "YYYY-MM-DD HH:MM:SS"
+string soloFecha(const string& fechaHora) {
+    return fechaHora.substr(0, 10);
 }
 
 int main() {
@@ -159,6 +195,79 @@ int main() {
              << " | Fecha: " << v.fecha_hora 
              << " | Monto: " << v.monto_local << endl;
     }
+        // === PROCESAMIENTO REAL ===
+    cout << "\n=== Autenticando en la API ===" << endl;
+    string token = obtenerTokenJWT();
+    if (token.empty()) {
+        cerr << "No se pudo obtener el token. Abortando." << endl;
+        return 1;
+    }
+    cout << "Token obtenido correctamente." << endl;
 
+    // Caché de tasas: clave = "pais|fecha", valor = tasa
+    unordered_map<string, double> cacheTasas;
+    // Acumulador: clave = (pais, cliente), valor = suma en USD
+    unordered_map<ClaveAcumulacion, double, HashClave> totales;
+
+    cout << "\n=== Procesando " << ventasValidas.size() << " ventas ===" << endl;
+
+    for (const auto& v : ventasValidas) {
+        string paisStr = nombrePais(v.pais);
+        string fecha = soloFecha(v.fecha_hora);
+        string claveCache = paisStr + "|" + fecha;
+
+        double tasa;
+        // Verificar si ya tenemos la tasa en caché
+        auto it = cacheTasas.find(claveCache);
+        if (it != cacheTasas.end()) {
+            tasa = it->second;
+        } else {
+            tasa = consultarTipoCambio(token, paisStr, fecha);
+            if (tasa > 0) {
+                cacheTasas[claveCache] = tasa;
+            } else {
+                cerr << "Advertencia: No se pudo obtener tasa para " 
+                     << paisStr << " " << fecha << ". Venta ignorada." << endl;
+                continue;
+            }
+        }
+
+        double montoUSD = v.monto_local / tasa;
+        ClaveAcumulacion clave{v.pais, v.id_cliente};
+        totales[clave] += montoUSD;
+    }
+
+    // === GENERAR ARCHIVO DE SALIDA ===
+    cout << "\n=== Generando archivo de salida ===" << endl;
+    ofstream salida("resumen_ventas_usd.csv");
+    if (!salida.is_open()) {
+        cerr << "Error: No se pudo crear resumen_ventas_usd.csv" << endl;
+        return 1;
+    }
+
+    // Convertir a vector para ordenar
+    vector<pair<ClaveAcumulacion, double>> resultados(totales.begin(), totales.end());
+    sort(resultados.begin(), resultados.end(), [](const auto& a, const auto& b) {
+        if (a.first.pais != b.first.pais) return a.first.pais < b.first.pais;
+        return a.first.id_cliente < b.first.id_cliente;
+    });
+
+    salida << "pais,id_cliente,total_usd" << endl;
+    for (const auto& r : resultados) {
+        salida << r.first.pais << "," << r.first.id_cliente << "," 
+               << fixed << setprecision(2) << r.second << endl;
+    }
+    salida.close();
+
+    cout << "Archivo resumen_ventas_usd.csv generado con " 
+         << resultados.size() << " registros." << endl;
+
+    // Mostrar resultados en consola
+    cout << "\n=== Totales por cliente/país (USD) ===" << endl;
+    for (const auto& r : resultados) {
+        cout << "País " << r.first.pais << " | Cliente " 
+             << r.first.id_cliente.substr(0, 8) << "... | USD " 
+             << fixed << setprecision(2) << r.second << endl;
+    }
     return 0;
 }
