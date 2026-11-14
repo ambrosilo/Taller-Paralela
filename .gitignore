@@ -1,0 +1,11 @@
+# Credenciales y configuración local
+.env
+config.txt
+
+# Archivos compilados
+*.exe
+*.o
+
+# Archivos de salida y errores
+resumen_ventas_usd.csv
+errores.log
