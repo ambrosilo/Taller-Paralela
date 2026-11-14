@@ -4,9 +4,11 @@
 #include <string>
 #include <vector>
 #include <unordered_set>
-#include <unordered_map>   
-#include <algorithm>       
-#include <iomanip>         
+#include <unordered_map>
+#include <algorithm>
+#include <iomanip>
+#include <ctime>      
+#include <omp.h>       
 #include "api.h"
 
 using namespace std;
@@ -74,6 +76,19 @@ string soloFecha(const string& fechaHora) {
     return fechaHora.substr(0, 10);
 }
 
+string restarDias(const string& fecha, int dias) {
+    std::tm tm = {};
+    std::istringstream ss(fecha);
+    ss >> std::get_time(&tm, "%Y-%m-%d");
+    std::time_t t = std::mktime(&tm);
+    t -= dias * 24 * 3600;
+    std::tm* tm_resultado = std::localtime(&t);   // <-- nombre cambiado
+    char buffer[11];
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", tm_resultado);
+    return string(buffer);
+}
+
+
 int main() {
     string nombreArchivo = "ventas.csv";
     ifstream archivo(nombreArchivo);
@@ -89,21 +104,37 @@ int main() {
     int numeroLinea = 0;
     int errores = 0;
 
-    while (getline(archivo, linea)) {
+        while (getline(archivo, linea)) {
         numeroLinea++;
         
         // Ignorar líneas vacías
         if (linea.empty()) continue;
 
+        // Ignorar la primera línea si es el encabezado
+        if (numeroLinea == 1 && linea.find("pais") != string::npos) {
+            continue;
+        }
+
         stringstream ss(linea);
         string campoPais, idCliente, idBoleta, fechaHora, campoMonto;
         
-        // Leer los 5 campos separados por coma
-        getline(ss, campoPais, ',');
-        getline(ss, idCliente, ',');
-        getline(ss, idBoleta, ',');
-        getline(ss, fechaHora, ',');
-        getline(ss, campoMonto, ',');
+        // Leer los 5 campos separados por punto y coma
+        getline(ss, campoPais, ';');
+        getline(ss, idCliente, ';');
+        getline(ss, idBoleta, ';');
+        getline(ss, fechaHora, ';');
+        getline(ss, campoMonto, ';');
+
+        // Quitar comillas de cada campo
+        auto quitarComillas = [](string& s) {
+            if (!s.empty() && s.front() == '"') s.erase(0, 1);
+            if (!s.empty() && s.back() == '"') s.pop_back();
+        };
+        quitarComillas(campoPais);
+        quitarComillas(idCliente);
+        quitarComillas(idBoleta);
+        quitarComillas(fechaHora);
+        quitarComillas(campoMonto);
 
         // Validar que todos los campos existan
         if (campoPais.empty() || idCliente.empty() || idBoleta.empty() || 
@@ -195,7 +226,7 @@ int main() {
              << " | Fecha: " << v.fecha_hora 
              << " | Monto: " << v.monto_local << endl;
     }
-        // === PROCESAMIENTO REAL ===
+        //  === PROCESAMIENTO REAL ===
     cout << "\n=== Autenticando en la API ===" << endl;
     string token = obtenerTokenJWT();
     if (token.empty()) {
@@ -204,39 +235,92 @@ int main() {
     }
     cout << "Token obtenido correctamente." << endl;
 
-    // Caché de tasas: clave = "pais|fecha", valor = tasa
+
+
+        // === PROCESAMIENTO PARALELO CON OPENMP ===
+    cout << "\n=== Procesando " << ventasValidas.size() << " ventas (paralelo) ===" << endl;
+
+    // Caché de tasas compartida entre hilos
     unordered_map<string, double> cacheTasas;
-    // Acumulador: clave = (pais, cliente), valor = suma en USD
+    // Acumuladores locales por hilo (evita condiciones de carrera en la suma)
+    int numHilos = omp_get_max_threads();
+    vector<unordered_map<ClaveAcumulacion, double, HashClave>> acumuladoresLocales(numHilos);
+  // Mapa global para acumular los totales combinados de todos los hilos
     unordered_map<ClaveAcumulacion, double, HashClave> totales;
+    double inicioParalelo = omp_get_wtime();
 
-    cout << "\n=== Procesando " << ventasValidas.size() << " ventas ===" << endl;
-
-    for (const auto& v : ventasValidas) {
+    #pragma omp parallel for schedule(dynamic)
+    for (size_t i = 0; i < ventasValidas.size(); i++) {
+        int hilo = omp_get_thread_num();
+        const Venta& v = ventasValidas[i];
         string paisStr = nombrePais(v.pais);
         string fecha = soloFecha(v.fecha_hora);
         string claveCache = paisStr + "|" + fecha;
 
-        double tasa;
-        // Verificar si ya tenemos la tasa en caché
-        auto it = cacheTasas.find(claveCache);
-        if (it != cacheTasas.end()) {
-            tasa = it->second;
-        } else {
-            tasa = consultarTipoCambio(token, paisStr, fecha);
-            if (tasa > 0) {
-                cacheTasas[claveCache] = tasa;
-            } else {
-                cerr << "Advertencia: No se pudo obtener tasa para " 
-                     << paisStr << " " << fecha << ". Venta ignorada." << endl;
-                continue;
+        double tasa = -1.0;
+        bool tasaEncontrada = false;
+
+        // Buscar en caché (sección crítica)
+        #pragma omp critical(cache)
+        {
+            auto it = cacheTasas.find(claveCache);
+            if (it != cacheTasas.end()) {
+                tasa = it->second;
+                tasaEncontrada = true;
             }
         }
 
+        // Si no está en caché, consultar la API
+        if (!tasaEncontrada) {
+            tasa = consultarTipoCambio(token, paisStr, fecha);
+
+            // Si falla, buscar hacia atrás hasta 7 días
+            if (tasa <= 0) {
+                for (int dias = 1; dias <= 7; dias++) {
+                    string fechaAnterior = restarDias(fecha, dias);
+                    double tasaAnterior = consultarTipoCambio(token, paisStr, fechaAnterior);
+                    if (tasaAnterior > 0) {
+                        tasa = tasaAnterior;
+                        break;
+                    }
+                }
+            }
+
+            // Guardar en caché (sección crítica)
+            if (tasa > 0) {
+                #pragma omp critical(cache)
+                {
+                    cacheTasas[claveCache] = tasa;
+                }
+            }
+        }
+
+        // Si aún no hay tasa, ignorar la venta
+        if (tasa <= 0) {
+            #pragma omp critical(errores)
+            {
+                cerr << "Advertencia: No se encontró tasa para " 
+                     << paisStr << " " << fecha << ". Venta ignorada." << endl;
+            }
+            continue;
+        }
+
+        // Convertir y acumular en el acumulador local del hilo
         double montoUSD = v.monto_local / tasa;
         ClaveAcumulacion clave{v.pais, v.id_cliente};
-        totales[clave] += montoUSD;
+        acumuladoresLocales[hilo][clave] += montoUSD;
     }
 
+    double finParalelo = omp_get_wtime();
+    cout << "Tiempo de procesamiento paralelo: " << (finParalelo - inicioParalelo) << " segundos" << endl;
+
+    // Combinar acumuladores locales en el mapa global
+    
+    for (const auto& acumulador : acumuladoresLocales) {
+        for (const auto& par : acumulador) {
+            totales[par.first] += par.second;
+        }
+    }
     // === GENERAR ARCHIVO DE SALIDA ===
     cout << "\n=== Generando archivo de salida ===" << endl;
     ofstream salida("resumen_ventas_usd.csv");
