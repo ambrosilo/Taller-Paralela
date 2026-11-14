@@ -11,7 +11,7 @@ using namespace std;
 struct Venta {
     int pais;               // 0=Chile, 1=Colombia, 2=Ecuador
     string id_cliente;      // UUID del cliente
-    string id_boleta;       // UUID de la boleta (único en todo el archivo)
+    string id_boleta;       // UUID de la boleta 
     string fecha_hora;      // Formato "YYYY-MM-DD HH:MM:SS"
     double monto_local;     // Monto en moneda local
 };
